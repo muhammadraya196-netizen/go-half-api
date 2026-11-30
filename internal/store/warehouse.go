@@ -163,6 +163,7 @@ func (s *Store) ListWarehouseMovements(ctx context.Context, f WarehouseMovementF
 		    $2::text IS NULL OR $2 = 'all'
 		    OR ($2 = 'in' AND (movement_kind = 'WAREHOUSE_IN' OR (movement_type = 'in' AND COALESCE(location_to,'') = 'warehouse')))
 		    OR ($2 = 'damage' AND movement_kind IN ('STOK_RUSAK','WAREHOUSE_DAMAGE'))
+		    OR ($2 = 'transfer_out' AND movement_kind = 'TRANSFER_OUT')
 		  )
 		  AND ($3::text IS NULL OR product_name ILIKE $3 OR transaction_number ILIKE $3)
 		  AND ($4::text IS NULL OR officer_id = $4)

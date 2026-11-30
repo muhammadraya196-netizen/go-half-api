@@ -252,7 +252,7 @@ type ReceiveItemInput struct {
 }
 
 func (s *Store) ReceiveStockRequest(ctx context.Context, requestID string, items []ReceiveItemInput, actor Actor) (StockRequest, error) {
-	if !IsStockSupervisor(actor.Role) && !IsWarehousePIC(actor.Role) {
+	if !IsStockSupervisor(actor.Role) {
 		return StockRequest{}, Forbidden("Hanya Supervisor Toko yang dapat mengonfirmasi penerimaan")
 	}
 	var result StockRequest
@@ -399,7 +399,7 @@ func (s *Store) ReceiveStockRequest(ctx context.Context, requestID string, items
 
 		_, err = q.db.Exec(ctx, `
 			UPDATE stock_requests
-			SET status = 'completed', received_by = $2, received_by_name = $3,
+			SET status = 'received', received_by = $2, received_by_name = $3,
 			    received_at = now(), updated_at = now()
 			WHERE id = $1 AND status = 'shipped'
 		`, req.ID, actor.ID, actor.Name)

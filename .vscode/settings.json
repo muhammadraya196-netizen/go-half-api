@@ -1,0 +1,8 @@
+{
+  "go.useLanguageServer": true,
+  "go.goroot": "${workspaceFolder}/.tools/go",
+  "go.alternateTools": {
+    "go": "${workspaceFolder}/.tools/go/bin/go",
+    "gopls": "${workspaceFolder}/.tools/bin/gopls"
+  }
+}

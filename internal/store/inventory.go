@@ -51,6 +51,8 @@ type StoreStockRow struct {
 	StatusLabel    string    `json:"statusLabel"`
 	StoreListed    bool      `json:"storeListed"`
 	UpdatedAt      time.Time `json:"updatedAt"`
+	Price          float64   `json:"price"`
+	Image          *string   `json:"image,omitempty"`
 }
 
 type StoreStockPage struct {
@@ -171,6 +173,7 @@ func (s *Store) ListStoreStock(ctx context.Context, search, category string, lis
 		SELECT
 		  p.id, p.name, c.name AS category, p.sku, p.stock, p.warehouse_stock,
 		  p.min_stock, COALESCE(u.code, 'pcs') AS unit_code, p.store_listed, p.updated_at,
+		  p.price, p.image,
 		  COUNT(*) OVER() AS total
 		FROM products p
 		JOIN categories c ON c.id = p.category_id
@@ -196,7 +199,7 @@ func (s *Store) ListStoreStock(ctx context.Context, search, category string, lis
 		if err := rows.Scan(
 			&row.ProductID, &row.Name, &row.Category, &row.SKU,
 			&row.StoreStock, &row.WarehouseStock, &row.MinStock, &unit,
-			&row.StoreListed, &row.UpdatedAt, &total,
+			&row.StoreListed, &row.UpdatedAt, &row.Price, &row.Image, &total,
 		); err != nil {
 			return StoreStockPage{}, err
 		}
@@ -359,6 +362,64 @@ func (s *Store) UnlistStoreProduct(ctx context.Context, productID string, actor 
 			return err
 		}
 		return nil
+	})
+}
+
+func (s *Store) VoidStoreMovement(ctx context.Context, id, reason string, actor Actor) error {
+	if !IsStockSupervisor(actor.Role) {
+		return Forbidden("Hanya Supervisor yang dapat membatalkan pencatatan stok toko")
+	}
+	if strings.TrimSpace(reason) == "" {
+		return BadRequest("Alasan pembatalan wajib diisi")
+	}
+	return s.tx(ctx, func(q *Queries) error {
+		var productID, kind, mtype string
+		var qty, before, after int32
+		var voided *time.Time
+		err := q.db.QueryRow(ctx, `
+			SELECT product_id, COALESCE(movement_kind,''), movement_type, quantity, stock_before, stock_after, voided_at
+			FROM stock_movements WHERE id = $1 FOR UPDATE
+		`, id).Scan(&productID, &kind, &mtype, &qty, &before, &after, &voided)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return NotFound("Pencatatan tidak ditemukan")
+		}
+		if err != nil {
+			return err
+		}
+		if voided != nil {
+			return BadRequest("Pencatatan sudah dibatalkan")
+		}
+		switch kind {
+		case "STOK_RUSAK", "STORE_ADJUST_IN", "STORE_ADJUST_OUT", "STORE_UNLIST":
+		default:
+			// damage reasons mapped to STOK_RUSAK; also allow generic store out damage
+			if !(mtype == "out" && (kind == "" || kind == "STORE_OUT")) {
+				return BadRequest("Hanya stok rusak atau penyesuaian stok toko yang dapat dibatalkan")
+			}
+		}
+		product, err := q.LockProduct(ctx, productID)
+		if err != nil {
+			return err
+		}
+		wh := product.Stock
+		if kind == "STORE_ADJUST_IN" || (mtype == "in" && kind == "STORE_ADJUST_IN") {
+			if int64(qty) > int64(wh) {
+				return BadRequest(fmt.Sprintf("Tidak dapat membatalkan: stok toko tidak cukup (%d)", wh))
+			}
+			wh -= qty
+		} else {
+			// damage / adjust out / unlist: kembalikan ke toko
+			wh += qty
+		}
+		if err := q.UpdateProductStock(ctx, UpdateProductStockParams{Stock: wh, ID: product.ID}); err != nil {
+			return err
+		}
+		_, err = q.db.Exec(ctx, `
+			UPDATE stock_movements
+			SET voided_at = now(), voided_by = $2, voided_by_name = $3, void_reason = $4
+			WHERE id = $1
+		`, id, actor.ID, actor.Name, reason)
+		return err
 	})
 }
 

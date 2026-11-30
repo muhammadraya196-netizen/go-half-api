@@ -38,10 +38,12 @@ func (s *Server) requireStockSupervisor(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return store.Actor{}, false
 	}
-	if actor.Role == "admin" || store.IsStockSupervisor(actor.Role) || store.HasMenu(actor.MenuAccess, "stock_request") {
+	// Hanya role supervisor/admin/manager — tidak cukup hanya punya menu stock_request
+	// (mencegah Kasir mengakses mutasi stok lewat manipulasi Access User).
+	if actor.Role == "admin" || store.IsStockSupervisor(actor.Role) {
 		return actor, true
 	}
-	writeError(w, store.Forbidden("Hanya Supervisor yang diizinkan"))
+	writeError(w, store.Forbidden("Hanya Supervisor yang diizinkan mengelola stok toko"))
 	return store.Actor{}, false
 }
 

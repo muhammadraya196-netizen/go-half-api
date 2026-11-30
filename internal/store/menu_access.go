@@ -37,7 +37,7 @@ func DefaultMenuAccess(role string) []string {
 	case "finance":
 		return []string{"orders", "sales_report", "settings"}
 	case "supervisor":
-		return []string{"dashboard", "pos", "orders", "products", "stock_store", "stock_request", "stock_damage", "settings"}
+		return []string{"dashboard", "pos", "orders", "products", "stock_store", "stock_request", "stock_damage", "stock_report", "settings"}
 	case "pic_gudang":
 		return []string{"dashboard", "stock_warehouse", "stock_warehouse_recap", "stock_damage", "stock_request", "settings"}
 	case "cashier":

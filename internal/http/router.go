@@ -52,6 +52,7 @@ func (s *Server) Router() http.Handler {
 		r.Post("/api/inventory/store/adjust", s.adjustStoreStock)
 		r.Delete("/api/inventory/store/{id}", s.unlistStoreProduct)
 		r.Get("/api/inventory/damage", s.listDamageHistory)
+		r.Post("/api/inventory/movements/{id}/void", s.voidStoreMovement)
 
 		r.Get("/api/stock-requests", s.listStockRequests)
 		r.Post("/api/stock-requests", s.createStockRequest)

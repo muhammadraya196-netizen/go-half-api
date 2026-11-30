@@ -132,6 +132,9 @@ func (s *Server) listProducts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) createProduct(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireStockSupervisor(w, r); !ok {
+		return
+	}
 	var body productBody
 	if err := decodeJSON(r, &body); err != nil {
 		writeMessage(w, http.StatusBadRequest, "Body JSON tidak valid")
@@ -199,6 +202,9 @@ func (s *Server) getProduct(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updateProduct(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireStockSupervisor(w, r); !ok {
+		return
+	}
 	var body productBody
 	if err := decodeJSON(r, &body); err != nil {
 		writeMessage(w, http.StatusBadRequest, "Body JSON tidak valid")
@@ -207,6 +213,12 @@ func (s *Server) updateProduct(w http.ResponseWriter, r *http.Request) {
 	in, msg := validateProductUpdate(body)
 	if msg != "" {
 		writeMessage(w, http.StatusBadRequest, msg)
+		return
+	}
+	// Kasir/role lain tidak boleh mengubah saldo stok toko lewat PUT produk.
+	// Penambahan stok toko hanya melalui penerimaan Request Stok.
+	if in.Stock != nil {
+		writeMessage(w, http.StatusForbidden, "Stok toko tidak boleh diubah langsung. Gunakan Request Stok atau penyesuaian resmi.")
 		return
 	}
 	product, err := s.Store.UpdateProduct(r.Context(), chiID(r), in)
@@ -302,6 +314,9 @@ func blankOptional(value string) *string {
 }
 
 func (s *Server) deleteProduct(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireStockSupervisor(w, r); !ok {
+		return
+	}
 	if err := s.Store.DeleteProduct(r.Context(), chiID(r)); err != nil {
 		writeError(w, err)
 		return

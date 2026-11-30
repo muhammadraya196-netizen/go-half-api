@@ -231,3 +231,20 @@ func (s *Server) createStockGuarded(w http.ResponseWriter, r *http.Request) {
 	}
 	s.createStock(w, r)
 }
+
+
+func (s *Server) voidStoreMovement(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireStockSupervisor(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	_ = decodeJSON(r, &body)
+	if err := s.Store.VoidStoreMovement(r.Context(), chiID(r), body.Reason, actor); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"message": "Pencatatan stok toko dibatalkan"})
+}

@@ -253,8 +253,8 @@ func (s *Server) receiveStockRequest(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !store.IsStockSupervisor(actor.Role) && !store.IsWarehousePIC(actor.Role) {
-		writeError(w, store.Forbidden("Hanya Supervisor yang dapat mengonfirmasi penerimaan"))
+	if !store.IsStockSupervisor(actor.Role) {
+		writeError(w, store.Forbidden("Hanya Supervisor Toko yang dapat mengonfirmasi penerimaan"))
 		return
 	}
 	var body struct {
