@@ -71,6 +71,46 @@ func (s *Server) Router() http.Handler {
 		r.Post("/api/warehouse/movements/{id}/void", s.voidWarehouseMovement)
 
 		r.Get("/api/analytics", s.analytics)
+
+		r.Get("/api/hr-dashboard", s.hrDashboard)
+		r.Get("/api/hr-reports", s.hrReports)
+		r.Get("/api/employees", s.listEmployees)
+		r.Post("/api/employees", s.createEmployee)
+		r.Get("/api/employees/unlinked-users", s.listUnlinkedUsers)
+		r.Get("/api/employees/{id}", s.getEmployee)
+		r.Patch("/api/employees/{id}", s.patchEmployee)
+		r.Get("/api/employees/{id}/salary-components", s.listSalaryComponents)
+		r.Post("/api/employees/{id}/salary-components", s.addSalaryComponent)
+
+		r.Get("/api/attendance/me", s.myAttendance)
+		r.Post("/api/attendance/check-in", s.checkIn)
+		r.Post("/api/attendance/check-out", s.checkOut)
+		r.Get("/api/attendance/monitoring", s.attendanceMonitoring)
+		r.Get("/api/attendance/recap", s.attendanceRecap)
+		r.Get("/api/attendance", s.listAttendance)
+		r.Patch("/api/attendance/{id}/adjust", s.adjustAttendance)
+		r.Get("/api/attendance/{id}/adjustments", s.listAdjustments)
+		r.Post("/api/attendance/{id}/overtime", s.approveOvertime)
+
+		r.Get("/api/work-shifts", s.listShifts)
+		r.Post("/api/work-shifts", s.saveShift)
+		r.Patch("/api/work-shifts/{id}", s.saveShift)
+		r.Get("/api/work-schedules", s.listSchedules)
+		r.Post("/api/work-schedules", s.saveSchedule)
+
+		r.Get("/api/leave-requests", s.listLeave)
+		r.Post("/api/leave-requests", s.createLeave)
+		r.Patch("/api/leave-requests/{id}/approval", s.reviewLeave)
+
+		r.Get("/api/payroll/policy", s.getPayrollPolicy)
+		r.Patch("/api/payroll/policy", s.savePayrollPolicy)
+		r.Get("/api/payroll", s.listPayroll)
+		r.Post("/api/payroll/generate", s.generatePayroll)
+		r.Get("/api/payroll/{id}", s.getPayroll)
+		r.Patch("/api/payroll/{id}/approve", s.approvePayroll)
+		r.Post("/api/payroll/{id}/payment", s.payPayroll)
+		r.Get("/api/payslips/me", s.myPayslips)
+		r.Get("/api/payslips/{id}", s.getPayslip)
 	})
 	return r
 }

@@ -33,6 +33,10 @@ func writeError(w http.ResponseWriter, err error) {
 		writeMessage(w, se.Status, se.Message)
 		return
 	}
+	if se, ok := err.(*simpleError); ok {
+		writeMessage(w, se.status, se.message)
+		return
+	}
 	slog.Error("api error", "err", err)
 	writeMessage(w, http.StatusInternalServerError, "Terjadi kesalahan server")
 }

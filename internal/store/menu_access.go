@@ -18,6 +18,16 @@ var AllMenuKeys = []string{
 	"stock_report",
 	"users",
 	"settings",
+	"hr_dashboard",
+	"employees",
+	"my_attendance",
+	"attendance_monitoring",
+	"work_schedules",
+	"leave_requests",
+	"attendance_recap",
+	"payroll",
+	"my_payslips",
+	"hr_reports",
 }
 
 var validMenus = map[string]struct{}{}
@@ -33,15 +43,15 @@ func DefaultMenuAccess(role string) []string {
 	case "admin":
 		return append([]string{}, AllMenuKeys...)
 	case "manager":
-		return []string{"dashboard", "orders", "sales_report", "stock_report", "settings"}
+		return []string{"dashboard", "orders", "sales_report", "stock_report", "settings", "hr_dashboard", "employees", "my_attendance", "attendance_monitoring", "work_schedules", "leave_requests", "attendance_recap", "payroll", "my_payslips", "hr_reports"}
 	case "finance":
-		return []string{"orders", "sales_report", "settings"}
+		return []string{"orders", "sales_report", "settings", "hr_dashboard", "employees", "my_attendance", "attendance_recap", "payroll", "my_payslips", "hr_reports", "leave_requests"}
 	case "supervisor":
-		return []string{"dashboard", "pos", "orders", "products", "stock_store", "stock_request", "stock_damage", "stock_report", "settings"}
+		return []string{"dashboard", "pos", "orders", "products", "stock_store", "stock_request", "stock_damage", "stock_report", "settings", "hr_dashboard", "employees", "my_attendance", "attendance_monitoring", "work_schedules", "leave_requests", "attendance_recap", "my_payslips"}
 	case "pic_gudang":
-		return []string{"dashboard", "stock_warehouse", "stock_warehouse_recap", "stock_damage", "stock_request", "settings"}
+		return []string{"dashboard", "stock_warehouse", "stock_warehouse_recap", "stock_damage", "stock_request", "settings", "my_attendance", "leave_requests", "my_payslips"}
 	case "cashier":
-		return []string{"dashboard", "pos", "orders", "products", "stock_store"}
+		return []string{"dashboard", "pos", "orders", "products", "stock_store", "my_attendance", "leave_requests", "my_payslips"}
 	default:
 		return []string{"dashboard"}
 	}
