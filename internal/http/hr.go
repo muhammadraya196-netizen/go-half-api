@@ -44,7 +44,7 @@ func attendanceJSON(item domain.Attendance) map[string]any {
 func leaveJSON(item domain.LeaveRequest) map[string]any {
 	return map[string]any{
 		"id": item.ID, "employeeId": item.EmployeeID, "employeeName": item.EmployeeName, "requestType": item.RequestType,
-		"startDate": item.StartDate, "endDate": item.EndDate, "reason": item.Reason, "attachmentUrl": item.AttachmentURL,
+		"startDate": item.StartDate, "endDate": item.EndDate, "dayCount": item.DayCount, "payClass": item.PayClass, "reason": item.Reason, "attachmentUrl": item.AttachmentURL,
 		"status": item.Status, "reviewedByName": item.ReviewedByName, "reviewNote": item.ReviewNote,
 		"reviewedAt": timePtr(item.ReviewedAt), "createdAt": iso(item.CreatedAt),
 	}
@@ -53,13 +53,13 @@ func leaveJSON(item domain.LeaveRequest) map[string]any {
 func payrollDetailJSON(item domain.PayrollDetail) map[string]any {
 	return map[string]any{
 		"id": item.ID, "periodId": item.PeriodID, "employeeId": item.EmployeeID, "employeeName": item.EmployeeName,
-		"employeeCode": item.EmployeeCode, "payMethod": item.PayMethod, "baseSalary": item.BaseSalary,
+		"employeeCode": item.EmployeeCode, "position": item.Position, "payMethod": item.PayMethod, "baseSalary": item.BaseSalary,
 		"allowances": item.Allowances, "incentives": item.Incentives, "overtimePay": item.OvertimePay,
 		"deductions": item.Deductions, "grossPay": item.GrossPay, "netPay": item.NetPay,
 		"scheduledDays": item.ScheduledDays, "presentDays": item.PresentDays, "lateDays": item.LateDays,
 		"leaveDays": item.LeaveDays, "absentDays": item.AbsentDays, "workMinutes": item.WorkMinutes,
 		"overtimeMinutes": item.OvertimeMinutes, "periodStart": item.PeriodStart, "periodEnd": item.PeriodEnd,
-		"periodStatus": item.PeriodStatus,
+		"periodStatus": item.PeriodStatus, "paymentStatus": item.PaymentStatus,
 	}
 }
 
@@ -366,6 +366,19 @@ func (s *Server) saveSchedule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) leaveDayPreview(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireSessionActor(w, r)
+	if !ok {
+		return
+	}
+	payload, err := s.Store.LeaveDayPreview(r.Context(), actor, r.URL.Query().Get("startDate"), r.URL.Query().Get("endDate"), r.URL.Query().Get("requestType"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
 func (s *Server) listLeave(w http.ResponseWriter, r *http.Request) {
 	actor, ok := s.requireSessionActor(w, r)
 	if !ok {
@@ -474,6 +487,33 @@ func (s *Server) savePayrollPolicy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, item)
+}
+
+func (s *Server) payrollAccumulation(w http.ResponseWriter, r *http.Request) {
+	actor, ok := s.requireSessionActor(w, r)
+	if !ok {
+		return
+	}
+	item, err := s.Store.PayrollAccumulation(r.Context(), actor, r.URL.Query().Get("year"), r.URL.Query().Get("month"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	employees := make([]map[string]any, 0, len(item.Employees))
+	for _, row := range item.Employees {
+		employees = append(employees, payrollDetailJSON(row))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"year": item.Year, "month": item.Month, "periodLabel": item.PeriodLabel,
+		"calendarStart": item.CalendarStart, "calendarEnd": item.CalendarEnd,
+		"periodStart": item.PeriodStart, "periodEnd": item.PeriodEnd, "periodId": item.PeriodID,
+		"source": item.Source, "status": item.Status, "statusLabel": item.StatusLabel,
+		"employeeCount": item.EmployeeCount, "totalBaseSalary": item.TotalBaseSalary,
+		"totalAllowances": item.TotalAllowances, "totalIncentives": item.TotalIncentives,
+		"totalOvertimePay": item.TotalOvertime, "totalDeductions": item.TotalDeductions,
+		"totalGross": item.TotalGross, "totalNet": item.TotalNet, "totalPaid": item.TotalPaid,
+		"totalUnpaid": item.TotalUnpaid, "policy": item.Policy, "employees": employees, "periods": item.Periods,
+	})
 }
 
 func (s *Server) listPayroll(w http.ResponseWriter, r *http.Request) {

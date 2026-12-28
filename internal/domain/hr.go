@@ -81,6 +81,8 @@ type LeaveRequest struct {
 	RequestType    string     `json:"requestType"`
 	StartDate      string     `json:"startDate"`
 	EndDate        string     `json:"endDate"`
+	DayCount       int        `json:"dayCount"`
+	PayClass       string     `json:"payClass"`
 	Reason         string     `json:"reason"`
 	AttachmentURL  *string    `json:"attachmentUrl"`
 	Status         string     `json:"status"`
@@ -117,6 +119,7 @@ type PayrollDetail struct {
 	EmployeeID      string `json:"employeeId"`
 	EmployeeName    string `json:"employeeName"`
 	EmployeeCode    string `json:"employeeCode"`
+	Position        string `json:"position"`
 	PayMethod       string `json:"payMethod"`
 	BaseSalary      int64  `json:"baseSalary"`
 	Allowances      int64  `json:"allowances"`
@@ -135,4 +138,32 @@ type PayrollDetail struct {
 	PeriodStart     string `json:"periodStart"`
 	PeriodEnd       string `json:"periodEnd"`
 	PeriodStatus    string `json:"periodStatus"`
+	PaymentStatus   string `json:"paymentStatus,omitempty"`
+}
+
+type PayrollAccumulation struct {
+	Year            int              `json:"year"`
+	Month           int              `json:"month"`
+	PeriodLabel     string           `json:"periodLabel"`
+	CalendarStart   string           `json:"calendarStart"`
+	CalendarEnd     string           `json:"calendarEnd"`
+	PeriodStart     string           `json:"periodStart"`
+	PeriodEnd       string           `json:"periodEnd"`
+	PeriodID        string           `json:"periodId"`
+	Source          string           `json:"source"`
+	Status          string           `json:"status"`
+	StatusLabel     string           `json:"statusLabel"`
+	EmployeeCount   int              `json:"employeeCount"`
+	TotalBaseSalary int64            `json:"totalBaseSalary"`
+	TotalAllowances int64            `json:"totalAllowances"`
+	TotalIncentives int64            `json:"totalIncentives"`
+	TotalOvertime   int64            `json:"totalOvertimePay"`
+	TotalDeductions int64            `json:"totalDeductions"`
+	TotalGross      int64            `json:"totalGross"`
+	TotalNet        int64            `json:"totalNet"`
+	TotalPaid       int64            `json:"totalPaid"`
+	TotalUnpaid     int64            `json:"totalUnpaid"`
+	Policy          PayrollPolicy    `json:"policy"`
+	Employees       []PayrollDetail  `json:"employees"`
+	Periods         []PayrollPeriod  `json:"periods"`
 }

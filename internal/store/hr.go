@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -753,7 +754,7 @@ func (s *Store) MonitoringSummary(ctx context.Context, actor Actor, day string) 
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM attendance WHERE work_date=$1 AND late_minutes > 0`, day).Scan(&late)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM attendance WHERE work_date=$1 AND check_in_at IS NOT NULL AND check_out_at IS NULL`, day).Scan(&working)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM attendance WHERE work_date=$1 AND check_out_at IS NOT NULL`, day).Scan(&checkedOut)
-	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM attendance WHERE work_date=$1 AND status IN ('permit','leave','urgent')`, day).Scan(&leave)
+	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM attendance WHERE work_date=$1 AND status IN ('permit','leave','urgent','maternity','important','other')`, day).Scan(&leave)
 	_ = s.pool.QueryRow(ctx, `SELECT COUNT(*) FROM attendance WHERE work_date=$1 AND status='sick'`, day).Scan(&sick)
 	notIn := scheduled - checkedIn
 	if notIn < 0 {
@@ -938,17 +939,47 @@ func (s *Store) CreateLeave(ctx context.Context, actor Actor, reqType, start, en
 	if err != nil {
 		return domain.LeaveRequest{}, err
 	}
-	if reqType != "permit" && reqType != "sick" && reqType != "leave" && reqType != "urgent" {
+	if !validLeaveType(reqType) {
 		return domain.LeaveRequest{}, BadRequest("Jenis pengajuan tidak valid")
 	}
-	if _, err := parseDate(start); err != nil {
+	startAt, err := parseDate(start)
+	if err != nil {
 		return domain.LeaveRequest{}, BadRequest("Tanggal mulai tidak valid")
 	}
-	if _, err := parseDate(end); err != nil {
+	endAt, err := parseDate(end)
+	if err != nil {
 		return domain.LeaveRequest{}, BadRequest("Tanggal selesai tidak valid")
+	}
+	if endAt.Before(startAt) {
+		return domain.LeaveRequest{}, BadRequest("Tanggal selesai tidak boleh sebelum tanggal mulai")
 	}
 	if len(strings.TrimSpace(reason)) < 3 {
 		return domain.LeaveRequest{}, BadRequest("Alasan wajib diisi")
+	}
+	var overlap int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM leave_requests
+		WHERE employee_id=$1 AND status IN ('pending','approved')
+		  AND start_date <= $3 AND end_date >= $2
+	`, emp.ID, start, end).Scan(&overlap); err != nil {
+		return domain.LeaveRequest{}, err
+	}
+	if overlap > 0 {
+		return domain.LeaveRequest{}, Conflict("Sudah ada pengajuan izin atau cuti pada rentang tanggal ini")
+	}
+	if reqType == "leave" {
+		balance, balErr := s.LeaveBalance(ctx, emp.ID)
+		if balErr != nil {
+			return domain.LeaveRequest{}, balErr
+		}
+		days, dayErr := s.countableLeaveDays(ctx, emp.ID, start, end)
+		if dayErr != nil {
+			return domain.LeaveRequest{}, dayErr
+		}
+		remaining, _ := balance["remaining"].(int)
+		if days > remaining {
+			return domain.LeaveRequest{}, BadRequest("Saldo cuti tahunan tidak mencukupi")
+		}
 	}
 	id := newID("lv-")
 	_, err = s.pool.Exec(ctx, `
@@ -994,6 +1025,12 @@ func (s *Store) GetLeave(ctx context.Context, actor Actor, id string) (domain.Le
 			return domain.LeaveRequest{}, Forbidden("Tidak dapat melihat pengajuan orang lain")
 		}
 	}
+	days, err := s.countableLeaveDays(ctx, item.EmployeeID, item.StartDate, item.EndDate)
+	if err != nil {
+		return domain.LeaveRequest{}, err
+	}
+	item.DayCount = days
+	item.PayClass = s.leavePayClass(ctx, item.RequestType)
 	return item, nil
 }
 
@@ -1020,6 +1057,12 @@ func (s *Store) ListLeave(ctx context.Context, actor Actor, status string, mine 
 		if err != nil {
 			return nil, err
 		}
+		days, dayErr := s.countableLeaveDays(ctx, item.EmployeeID, item.StartDate, item.EndDate)
+		if dayErr != nil {
+			return nil, dayErr
+		}
+		item.DayCount = days
+		item.PayClass = s.leavePayClass(ctx, item.RequestType)
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -1064,6 +1107,13 @@ func (s *Store) ReviewLeave(ctx context.Context, actor Actor, id, status, note s
 		end, _ := parseDate(item.EndDate)
 		attStatus := item.RequestType
 		for d := start; !d.After(end); d = d.Add(24 * time.Hour) {
+			sched, schedErr := s.resolveSchedule(ctx, item.EmployeeID, d)
+			if schedErr != nil {
+				return domain.LeaveRequest{}, schedErr
+			}
+			if sched.DayOff {
+				continue
+			}
 			_, err = tx.Exec(ctx, `
 				INSERT INTO attendance (id, employee_id, work_date, status, source)
 				VALUES ($1,$2,$3,$4,'leave')
@@ -1098,7 +1148,7 @@ func (s *Store) AttendanceRecap(ctx context.Context, actor Actor, start, end, em
 		       COUNT(*) FILTER (WHERE a.late_minutes > 0) AS late_days,
 		       COUNT(*) FILTER (WHERE a.status='permit') AS permit_days,
 		       COUNT(*) FILTER (WHERE a.status='sick') AS sick_days,
-		       COUNT(*) FILTER (WHERE a.status IN ('leave','urgent')) AS leave_days,
+		       COUNT(*) FILTER (WHERE a.status IN ('leave','urgent','maternity','important')) AS leave_days,
 		       COUNT(*) FILTER (WHERE a.status='absent') AS absent_days,
 		       COALESCE(SUM(a.work_minutes),0) AS work_minutes,
 		       COALESCE(SUM(CASE WHEN a.overtime_approved THEN a.overtime_minutes ELSE 0 END),0) AS overtime_minutes
@@ -1139,7 +1189,7 @@ func (s *Store) GetPayrollPolicy(ctx context.Context) (domain.PayrollPolicy, err
 		FROM payroll_policies WHERE id='default'
 	`).Scan(&item.Timezone, &item.MonthlyDivisor, &item.LateGraceMinutes, &item.OvertimeRequiresApproval, &item.DeductUnpaidAbsence, &item.DeductUnpaidLeave, &item.PaidLeaveTypes)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return domain.PayrollPolicy{Timezone: "Asia/Makassar", MonthlyDivisor: 30, OvertimeRequiresApproval: true, PaidLeaveTypes: []string{"permit", "sick", "leave", "urgent"}}, nil
+		return domain.PayrollPolicy{Timezone: "Asia/Makassar", MonthlyDivisor: 30, OvertimeRequiresApproval: true, PaidLeaveTypes: []string{"permit", "sick", "leave", "urgent", "maternity", "important"}}, nil
 	}
 	return item, err
 }
@@ -1155,7 +1205,7 @@ func (s *Store) SavePayrollPolicy(ctx context.Context, actor Actor, in domain.Pa
 		in.Timezone = "Asia/Makassar"
 	}
 	if in.PaidLeaveTypes == nil {
-		in.PaidLeaveTypes = []string{"permit", "sick", "leave", "urgent"}
+		in.PaidLeaveTypes = []string{"permit", "sick", "leave", "urgent", "maternity", "important"}
 	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO payroll_policies (id, timezone, monthly_divisor, late_grace_minutes, overtime_requires_approval, deduct_unpaid_absence, deduct_unpaid_leave, paid_leave_types, updated_at, updated_by)
@@ -1197,66 +1247,141 @@ func (s *Store) ListPayrollPeriods(ctx context.Context, actor Actor) ([]domain.P
 	return out, rows.Err()
 }
 
-func (s *Store) GeneratePayroll(ctx context.Context, actor Actor, start, end string) (domain.PayrollPeriod, error) {
-	if !hrFinance(actor.Role) {
-		return domain.PayrollPeriod{}, Forbidden("Hanya Admin atau Finance yang dapat menghitung payroll")
+func payrollStatusLabel(status, source string) string {
+	if source == "preview" || status == "" {
+		return "Belum diproses"
 	}
-	startAt, err := parseDate(start)
+	switch status {
+	case "DRAFT":
+		return "Dalam perhitungan"
+	case "REVIEW":
+		return "Menunggu persetujuan"
+	case "APPROVED":
+		return "Siap dibayarkan"
+	case "PAID":
+		return "Sudah dibayarkan"
+	default:
+		return status
+	}
+}
+
+func monthBounds(year, month int) (time.Time, time.Time, error) {
+	if year < 2000 || year > 2100 || month < 1 || month > 12 {
+		return time.Time{}, time.Time{}, BadRequest("Periode bulan atau tahun tidak valid")
+	}
+	loc, err := time.LoadLocation("Asia/Makassar")
 	if err != nil {
-		return domain.PayrollPeriod{}, BadRequest("Tanggal mulai periode tidak valid")
+		loc = time.FixedZone("WITA", 8*3600)
 	}
-	endAt, err := parseDate(end)
-	if err != nil {
-		return domain.PayrollPeriod{}, BadRequest("Tanggal akhir periode tidak valid")
+	start := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, loc)
+	end := start.AddDate(0, 1, -1)
+	return start, end, nil
+}
+
+func monthLabelID(year, month int) string {
+	names := []string{"", "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"}
+	if month < 1 || month > 12 {
+		return ""
 	}
-	policy, err := s.GetPayrollPolicy(ctx)
-	if err != nil {
-		return domain.PayrollPeriod{}, err
-	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return domain.PayrollPeriod{}, err
-	}
-	defer tx.Rollback(ctx)
-	var periodID, status string
-	err = tx.QueryRow(ctx, `SELECT id, status FROM payroll_periods WHERE period_start=$1 AND period_end=$2 FOR UPDATE`, start, end).Scan(&periodID, &status)
-	if errors.Is(err, pgx.ErrNoRows) {
-		periodID = newID("pay-")
-		_, err = tx.Exec(ctx, `
-			INSERT INTO payroll_periods (id, period_start, period_end, status, generated_at, generated_by)
-			VALUES ($1,$2,$3,'DRAFT', now(), $4)
-		`, periodID, start, end, actor.ID)
-		if err != nil {
-			return domain.PayrollPeriod{}, err
-		}
-		status = "DRAFT"
-	} else if err != nil {
-		return domain.PayrollPeriod{}, err
-	}
-	if status == "APPROVED" || status == "PAID" {
-		return domain.PayrollPeriod{}, Conflict("Payroll yang sudah disetujui atau dibayar tidak dapat dihitung ulang")
-	}
-	_, err = tx.Exec(ctx, `DELETE FROM payroll_details WHERE period_id=$1`, periodID)
-	if err != nil {
-		return domain.PayrollPeriod{}, err
-	}
+	return names[month] + " " + strconv.Itoa(year)
+}
+
+func (s *Store) computePayrollRows(ctx context.Context, start, end string, startAt, endAt time.Time, policy domain.PayrollPolicy) ([]domain.PayrollDetail, error) {
 	emps, err := s.ListEmployees(ctx, "", "all", "active", true)
 	if err != nil {
-		return domain.PayrollPeriod{}, err
+		return nil, err
+	}
+	type attendanceAgg struct {
+		present, late, leaveDays, unpaidLeave, absent, workMin, otMin int32
+	}
+	attendanceByEmp := map[string]attendanceAgg{}
+	attRows, err := s.pool.Query(ctx, `
+		SELECT employee_id,
+		       COUNT(*) FILTER (WHERE status IN ('present','late','working','checked_out')),
+		       COUNT(*) FILTER (WHERE late_minutes > 0),
+		       COUNT(*) FILTER (WHERE status IN ('permit','sick','leave','urgent','maternity','important','other')),
+		       COUNT(*) FILTER (WHERE status='absent'),
+		       COALESCE(SUM(work_minutes),0),
+		       COALESCE(SUM(CASE WHEN overtime_approved OR $3 = FALSE THEN overtime_minutes ELSE 0 END),0)
+		FROM attendance
+		WHERE work_date BETWEEN $1 AND $2
+		GROUP BY employee_id
+	`, start, end, policy.OvertimeRequiresApproval)
+	if err != nil {
+		return nil, err
+	}
+	for attRows.Next() {
+		var employeeID string
+		var agg attendanceAgg
+		if err := attRows.Scan(&employeeID, &agg.present, &agg.late, &agg.leaveDays, &agg.absent, &agg.workMin, &agg.otMin); err != nil {
+			attRows.Close()
+			return nil, err
+		}
+		attendanceByEmp[employeeID] = agg
+	}
+	attRows.Close()
+	if err := attRows.Err(); err != nil {
+		return nil, err
+	}
+	leaveRows, err := s.pool.Query(ctx, `
+		SELECT employee_id, status, COUNT(*)
+		FROM attendance
+		WHERE work_date BETWEEN $1 AND $2
+		  AND status IN ('permit','sick','leave','urgent','maternity','important','other')
+		GROUP BY employee_id, status
+	`, start, end)
+	if err != nil {
+		return nil, err
+	}
+	for leaveRows.Next() {
+		var employeeID, status string
+		var count int32
+		if err := leaveRows.Scan(&employeeID, &status, &count); err != nil {
+			leaveRows.Close()
+			return nil, err
+		}
+		if !paidLeaveType(policy.PaidLeaveTypes, status) {
+			agg := attendanceByEmp[employeeID]
+			agg.unpaidLeave += count
+			attendanceByEmp[employeeID] = agg
+		}
+	}
+	leaveRows.Close()
+	if err := leaveRows.Err(); err != nil {
+		return nil, err
+	}
+	type componentAgg struct{ allowances, incentives, deductions int64 }
+	componentByEmp := map[string]componentAgg{}
+	compRows, err := s.pool.Query(ctx, `
+		SELECT employee_id,
+		       COALESCE(SUM(amount) FILTER (WHERE kind='allowance'),0),
+		       COALESCE(SUM(amount) FILTER (WHERE kind='incentive'),0),
+		       COALESCE(SUM(amount) FILTER (WHERE kind='deduction'),0)
+		FROM salary_components
+		WHERE is_active
+		GROUP BY employee_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	for compRows.Next() {
+		var employeeID string
+		var agg componentAgg
+		if err := compRows.Scan(&employeeID, &agg.allowances, &agg.incentives, &agg.deductions); err != nil {
+			compRows.Close()
+			return nil, err
+		}
+		componentByEmp[employeeID] = agg
+	}
+	compRows.Close()
+	if err := compRows.Err(); err != nil {
+		return nil, err
 	}
 	calendarDays := int(endAt.Sub(startAt).Hours()/24) + 1
+	out := make([]domain.PayrollDetail, 0, len(emps))
 	for _, emp := range emps {
-		var present, late, leaveDays, absent, workMin, otMin int32
-		_ = tx.QueryRow(ctx, `
-			SELECT
-			  COUNT(*) FILTER (WHERE status IN ('present','late','working','checked_out')),
-			  COUNT(*) FILTER (WHERE late_minutes > 0),
-			  COUNT(*) FILTER (WHERE status IN ('permit','sick','leave','urgent')),
-			  COUNT(*) FILTER (WHERE status='absent'),
-			  COALESCE(SUM(work_minutes),0),
-			  COALESCE(SUM(CASE WHEN overtime_approved OR $4 = FALSE THEN overtime_minutes ELSE 0 END),0)
-			FROM attendance WHERE employee_id=$1 AND work_date BETWEEN $2 AND $3
-		`, emp.ID, start, end, policy.OvertimeRequiresApproval).Scan(&present, &late, &leaveDays, &absent, &workMin, &otMin)
+		agg := attendanceByEmp[emp.ID]
+		present, late, leaveDays, unpaidLeave, absent, workMin, otMin := agg.present, agg.late, agg.leaveDays, agg.unpaidLeave, agg.absent, agg.workMin, agg.otMin
 		base := int64(0)
 		if emp.BaseSalary != nil {
 			base = *emp.BaseSalary
@@ -1294,10 +1419,11 @@ func (s *Store) GeneratePayroll(ctx context.Context, actor Actor, start, end str
 		if grossBase < 0 {
 			grossBase = 0
 		}
-		var allowances, incentives, deductions int64
-		_ = tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM salary_components WHERE employee_id=$1 AND is_active AND kind='allowance'`, emp.ID).Scan(&allowances)
-		_ = tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM salary_components WHERE employee_id=$1 AND is_active AND kind='incentive'`, emp.ID).Scan(&incentives)
-		_ = tx.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM salary_components WHERE employee_id=$1 AND is_active AND kind='deduction'`, emp.ID).Scan(&deductions)
+		comps := componentByEmp[emp.ID]
+		allowances, incentives, deductions := comps.allowances, comps.incentives, comps.deductions
+		if policy.DeductUnpaidLeave && unpaidLeave > 0 && policy.MonthlyDivisor > 0 && method != "daily" && method != "hourly" {
+			deductions += (base / int64(policy.MonthlyDivisor)) * int64(unpaidLeave)
+		}
 		overtimePay := int64(0)
 		if emp.HourlyRate != nil {
 			overtimePay = (*emp.HourlyRate) * int64(otMin) / 60
@@ -1309,16 +1435,92 @@ func (s *Store) GeneratePayroll(ctx context.Context, actor Actor, start, end str
 		if net < 0 {
 			net = 0
 		}
+		out = append(out, domain.PayrollDetail{
+			EmployeeID: emp.ID, EmployeeName: emp.FullName, EmployeeCode: emp.EmployeeCode, Position: emp.Position,
+			PayMethod: method, BaseSalary: grossBase, Allowances: allowances, Incentives: incentives, OvertimePay: overtimePay,
+			Deductions: deductions, GrossPay: gross, NetPay: net, ScheduledDays: int32(calendarDays), PresentDays: present,
+			LateDays: late, LeaveDays: leaveDays, AbsentDays: absent, WorkMinutes: workMin, OvertimeMinutes: otMin,
+			PeriodStart: start, PeriodEnd: end, PaymentStatus: "Belum dibayar",
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) GeneratePayroll(ctx context.Context, actor Actor, start, end string) (domain.PayrollPeriod, error) {
+	if !hrFinance(actor.Role) {
+		return domain.PayrollPeriod{}, Forbidden("Hanya Admin atau Finance yang dapat menghitung payroll")
+	}
+	startAt, err := parseDate(start)
+	if err != nil {
+		return domain.PayrollPeriod{}, BadRequest("Tanggal mulai periode tidak valid")
+	}
+	endAt, err := parseDate(end)
+	if err != nil {
+		return domain.PayrollPeriod{}, BadRequest("Tanggal akhir periode tidak valid")
+	}
+	if endAt.Before(startAt) {
+		return domain.PayrollPeriod{}, BadRequest("Tanggal akhir periode tidak boleh sebelum tanggal mulai")
+	}
+	var overlapID string
+	err = s.pool.QueryRow(ctx, `
+		SELECT id FROM payroll_periods
+		WHERE period_start <= $2 AND period_end >= $1
+		  AND NOT (period_start=$1 AND period_end=$2)
+		LIMIT 1
+	`, start, end).Scan(&overlapID)
+	if err == nil {
+		return domain.PayrollPeriod{}, Conflict("Periode ini bertumpang tindih dengan payroll yang sudah ada")
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.PayrollPeriod{}, err
+	}
+	policy, err := s.GetPayrollPolicy(ctx)
+	if err != nil {
+		return domain.PayrollPeriod{}, err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return domain.PayrollPeriod{}, err
+	}
+	defer tx.Rollback(ctx)
+	var periodID, status string
+	err = tx.QueryRow(ctx, `SELECT id, status FROM payroll_periods WHERE period_start=$1 AND period_end=$2 FOR UPDATE`, start, end).Scan(&periodID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		periodID = newID("pay-")
+		_, err = tx.Exec(ctx, `
+			INSERT INTO payroll_periods (id, period_start, period_end, status, generated_at, generated_by)
+			VALUES ($1,$2,$3,'DRAFT', now(), $4)
+		`, periodID, start, end, actor.ID)
+		if err != nil {
+			return domain.PayrollPeriod{}, err
+		}
+		status = "DRAFT"
+	} else if err != nil {
+		return domain.PayrollPeriod{}, err
+	}
+	if status == "APPROVED" || status == "PAID" {
+		return domain.PayrollPeriod{}, Conflict("Payroll yang sudah disetujui atau dibayar tidak dapat dihitung ulang")
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM payroll_details WHERE period_id=$1`, periodID)
+	if err != nil {
+		return domain.PayrollPeriod{}, err
+	}
+	rows, err := s.computePayrollRows(ctx, start, end, startAt, endAt, policy)
+	if err != nil {
+		return domain.PayrollPeriod{}, err
+	}
+	for _, row := range rows {
 		snapshot, _ := json.Marshal(map[string]any{
-			"calendarDays": calendarDays, "scheduledNote": "Hari kerja mengikuti jadwal karyawan, bukan asumsi 30 hari kerja",
-			"policy": policy, "presentDays": present, "absentDays": absent,
+			"calendarDays": row.ScheduledDays, "scheduledNote": "Hari kerja mengikuti jadwal karyawan, bukan asumsi 30 hari kerja",
+			"policy": policy, "presentDays": row.PresentDays, "absentDays": row.AbsentDays,
+			"lateDays": row.LateDays, "leaveDays": row.LeaveDays, "workMinutes": row.WorkMinutes, "overtimeMinutes": row.OvertimeMinutes,
 		})
 		_, err = tx.Exec(ctx, `
 			INSERT INTO payroll_details (
 			  id, period_id, employee_id, pay_method, base_salary, allowances, incentives, overtime_pay, deductions,
 			  gross_pay, net_pay, scheduled_days, present_days, late_days, leave_days, absent_days, work_minutes, overtime_minutes, snapshot
 			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
-		`, newID("pd-"), periodID, emp.ID, method, grossBase, allowances, incentives, overtimePay, deductions, gross, net, calendarDays, present, late, leaveDays, absent, workMin, otMin, snapshot)
+		`, newID("pd-"), periodID, row.EmployeeID, row.PayMethod, row.BaseSalary, row.Allowances, row.Incentives, row.OvertimePay, row.Deductions, row.GrossPay, row.NetPay, row.ScheduledDays, row.PresentDays, row.LateDays, row.LeaveDays, row.AbsentDays, row.WorkMinutes, row.OvertimeMinutes, snapshot)
 		if err != nil {
 			return domain.PayrollPeriod{}, err
 		}
@@ -1332,6 +1534,130 @@ func (s *Store) GeneratePayroll(ctx context.Context, actor Actor, start, end str
 	}
 	s.writeAudit(ctx, actor, "payroll.generate", "payroll", periodID, map[string]any{"start": start, "end": end})
 	return s.GetPayrollPeriod(ctx, actor, periodID)
+}
+
+func (s *Store) PayrollAccumulation(ctx context.Context, actor Actor, yearRaw, monthRaw string) (domain.PayrollAccumulation, error) {
+	if !hrFinance(actor.Role) {
+		return domain.PayrollAccumulation{}, Forbidden("Tidak memiliki akses payroll")
+	}
+	now := makassarNow()
+	year, month := now.Year(), int(now.Month())
+	if strings.TrimSpace(yearRaw) != "" {
+		parsed, err := strconv.Atoi(yearRaw)
+		if err != nil {
+			return domain.PayrollAccumulation{}, BadRequest("Tahun periode tidak valid")
+		}
+		year = parsed
+	}
+	if strings.TrimSpace(monthRaw) != "" {
+		parsed, err := strconv.Atoi(monthRaw)
+		if err != nil {
+			return domain.PayrollAccumulation{}, BadRequest("Bulan periode tidak valid")
+		}
+		month = parsed
+	}
+	startAt, endAt, err := monthBounds(year, month)
+	if err != nil {
+		return domain.PayrollAccumulation{}, err
+	}
+	calendarStart, calendarEnd := dateKey(startAt), dateKey(endAt)
+	policy, err := s.GetPayrollPolicy(ctx)
+	if err != nil {
+		return domain.PayrollAccumulation{}, err
+	}
+	periods, err := s.ListPayrollPeriods(ctx, actor)
+	if err != nil {
+		return domain.PayrollAccumulation{}, err
+	}
+	monthPeriods := make([]domain.PayrollPeriod, 0)
+	for _, period := range periods {
+		if period.PeriodStart <= calendarEnd && period.PeriodEnd >= calendarStart {
+			monthPeriods = append(monthPeriods, period)
+		}
+	}
+
+	out := domain.PayrollAccumulation{
+		Year: year, Month: month, PeriodLabel: monthLabelID(year, month),
+		CalendarStart: calendarStart, CalendarEnd: calendarEnd,
+		PeriodStart: calendarStart, PeriodEnd: calendarEnd,
+		Source: "preview", StatusLabel: payrollStatusLabel("", "preview"),
+		Policy: policy, Periods: monthPeriods, Employees: []domain.PayrollDetail{},
+	}
+
+	var chosen *domain.PayrollPeriod
+	for i := range monthPeriods {
+		period := monthPeriods[i]
+		if period.PeriodStart == calendarStart && period.PeriodEnd == calendarEnd {
+			chosen = &monthPeriods[i]
+			break
+		}
+	}
+	if chosen == nil && len(monthPeriods) > 0 {
+		chosen = &monthPeriods[0]
+		for i := range monthPeriods {
+			if monthPeriods[i].PeriodEnd > chosen.PeriodEnd {
+				chosen = &monthPeriods[i]
+			}
+		}
+	}
+
+	if chosen != nil {
+		details, err := s.ListPayrollDetails(ctx, actor, chosen.ID)
+		if err != nil {
+			return domain.PayrollAccumulation{}, err
+		}
+		out.Source = "stored"
+		out.PeriodID = chosen.ID
+		out.PeriodStart = chosen.PeriodStart
+		out.PeriodEnd = chosen.PeriodEnd
+		out.Status = chosen.Status
+		out.StatusLabel = payrollStatusLabel(chosen.Status, "stored")
+		out.Employees = details
+		var paid int64
+		_ = s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(amount),0) FROM payroll_payments WHERE period_id=$1`, chosen.ID).Scan(&paid)
+		out.TotalPaid = paid
+	} else {
+		rows, err := s.computePayrollRows(ctx, calendarStart, calendarEnd, startAt, endAt, policy)
+		if err != nil {
+			return domain.PayrollAccumulation{}, err
+		}
+		out.Employees = rows
+	}
+
+	seen := map[string]struct{}{}
+	unique := make([]domain.PayrollDetail, 0, len(out.Employees))
+	for _, row := range out.Employees {
+		if _, ok := seen[row.EmployeeID]; ok {
+			continue
+		}
+		seen[row.EmployeeID] = struct{}{}
+		if out.Status == "PAID" {
+			row.PaymentStatus = "Dibayar"
+		} else {
+			row.PaymentStatus = "Belum dibayar"
+		}
+		unique = append(unique, row)
+		out.TotalBaseSalary += row.BaseSalary
+		out.TotalAllowances += row.Allowances
+		out.TotalIncentives += row.Incentives
+		out.TotalOvertime += row.OvertimePay
+		out.TotalDeductions += row.Deductions
+		out.TotalGross += row.GrossPay
+		out.TotalNet += row.NetPay
+	}
+	out.Employees = unique
+	out.EmployeeCount = len(unique)
+	if out.Status == "PAID" && out.TotalPaid == 0 {
+		out.TotalPaid = out.TotalNet
+	}
+	if out.TotalPaid > out.TotalNet {
+		out.TotalPaid = out.TotalNet
+	}
+	out.TotalUnpaid = out.TotalNet - out.TotalPaid
+	if out.TotalUnpaid < 0 {
+		out.TotalUnpaid = 0
+	}
+	return out, nil
 }
 
 func (s *Store) GetPayrollPeriod(ctx context.Context, actor Actor, id string) (domain.PayrollPeriod, error) {
@@ -1356,7 +1682,7 @@ func (s *Store) ListPayrollDetails(ctx context.Context, actor Actor, periodID st
 		return nil, Forbidden("Tidak memiliki akses payroll")
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT d.id, d.period_id, d.employee_id, e.full_name, e.employee_code, d.pay_method, d.base_salary, d.allowances,
+		SELECT d.id, d.period_id, d.employee_id, e.full_name, e.employee_code, e.position, d.pay_method, d.base_salary, d.allowances,
 		       d.incentives, d.overtime_pay, d.deductions, d.gross_pay, d.net_pay, d.scheduled_days, d.present_days,
 		       d.late_days, d.leave_days, d.absent_days, d.work_minutes, d.overtime_minutes, p.period_start, p.period_end, p.status
 		FROM payroll_details d
@@ -1377,10 +1703,15 @@ func scanPayrollDetails(rows pgx.Rows) ([]domain.PayrollDetail, error) {
 	for rows.Next() {
 		var item domain.PayrollDetail
 		var start, end time.Time
-		if err := rows.Scan(&item.ID, &item.PeriodID, &item.EmployeeID, &item.EmployeeName, &item.EmployeeCode, &item.PayMethod, &item.BaseSalary, &item.Allowances, &item.Incentives, &item.OvertimePay, &item.Deductions, &item.GrossPay, &item.NetPay, &item.ScheduledDays, &item.PresentDays, &item.LateDays, &item.LeaveDays, &item.AbsentDays, &item.WorkMinutes, &item.OvertimeMinutes, &start, &end, &item.PeriodStatus); err != nil {
+		if err := rows.Scan(&item.ID, &item.PeriodID, &item.EmployeeID, &item.EmployeeName, &item.EmployeeCode, &item.Position, &item.PayMethod, &item.BaseSalary, &item.Allowances, &item.Incentives, &item.OvertimePay, &item.Deductions, &item.GrossPay, &item.NetPay, &item.ScheduledDays, &item.PresentDays, &item.LateDays, &item.LeaveDays, &item.AbsentDays, &item.WorkMinutes, &item.OvertimeMinutes, &start, &end, &item.PeriodStatus); err != nil {
 			return nil, err
 		}
 		item.PeriodStart, item.PeriodEnd = dateKey(start), dateKey(end)
+		if item.PeriodStatus == "PAID" {
+			item.PaymentStatus = "Dibayar"
+		} else {
+			item.PaymentStatus = "Belum dibayar"
+		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
@@ -1450,7 +1781,7 @@ func (s *Store) ListMyPayslips(ctx context.Context, actor Actor) ([]domain.Payro
 		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT d.id, d.period_id, d.employee_id, e.full_name, e.employee_code, d.pay_method, d.base_salary, d.allowances,
+		SELECT d.id, d.period_id, d.employee_id, e.full_name, e.employee_code, e.position, d.pay_method, d.base_salary, d.allowances,
 		       d.incentives, d.overtime_pay, d.deductions, d.gross_pay, d.net_pay, d.scheduled_days, d.present_days,
 		       d.late_days, d.leave_days, d.absent_days, d.work_minutes, d.overtime_minutes, p.period_start, p.period_end, p.status
 		FROM payroll_details d
@@ -1468,7 +1799,7 @@ func (s *Store) ListMyPayslips(ctx context.Context, actor Actor) ([]domain.Payro
 
 func (s *Store) GetPayslip(ctx context.Context, actor Actor, id string) (domain.PayrollDetail, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT d.id, d.period_id, d.employee_id, e.full_name, e.employee_code, d.pay_method, d.base_salary, d.allowances,
+		SELECT d.id, d.period_id, d.employee_id, e.full_name, e.employee_code, e.position, d.pay_method, d.base_salary, d.allowances,
 		       d.incentives, d.overtime_pay, d.deductions, d.gross_pay, d.net_pay, d.scheduled_days, d.present_days,
 		       d.late_days, d.leave_days, d.absent_days, d.work_minutes, d.overtime_minutes, p.period_start, p.period_end, p.status
 		FROM payroll_details d
